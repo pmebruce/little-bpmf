@@ -23,11 +23,23 @@ var mapReady=Promise.race([manifestRequest,manifestDeadline]).catch(function(){r
  clearTimeout(manifestTimer);
  map=manifest&&manifest.clips||{};
  eager=manifest&&Array.isArray(manifest.eager)?manifest.eager:[];
- if(ctx)warm();
+ if(ctx)warm();else prime();
 });
 function url(f){return BASE+f+'?v='+VER}
-function load(f){if(buffers[f])return Promise.resolve(buffers[f]);if(!ctx)return Promise.reject();if(!loading[f])loading[f]=fetch(url(f)).then(function(r){if(!r.ok)throw 0;return r.arrayBuffer()}).then(function(b){return new Promise(function(ok,no){ctx.decodeAudioData(b,ok,no)})}).then(function(b){buffers[f]=b;return b}).catch(function(e){delete loading[f];throw e});return loading[f]}
-function warm(){if(warmed||!map)return;warmed=true;var list=eager.slice(),i=0;function next(){if(i>=list.length)return;load(list[i++]).catch(function(){}).then(next)}for(var k=0;k<4;k++)next()}
+// Start fetching a small first group without unlocking audio or decoding the whole library.
+var firstBytes={};
+function prime(){
+ eager.slice(0,8).forEach(function(f){
+  firstBytes[f]=readClip(f).catch(function(){return null});
+ });
+}
+function readClip(f){return fetch(url(f)).then(function(r){if(!r.ok)throw 0;return r.arrayBuffer()})}
+function takeClip(f){
+ var p=firstBytes[f];delete firstBytes[f];
+ return p?p.then(function(b){return b||readClip(f)}):readClip(f);
+}
+function load(f){if(buffers[f])return Promise.resolve(buffers[f]);if(!ctx)return Promise.reject();if(!loading[f])loading[f]=takeClip(f).then(function(b){return new Promise(function(ok,no){ctx.decodeAudioData(b,ok,no)})}).then(function(b){delete loading[f];buffers[f]=b;var keys=Object.keys(buffers);if(keys.length>40)delete buffers[keys[0]];return b}).catch(function(e){delete loading[f];throw e});return loading[f]}
+function warm(){if(warmed||!map)return;warmed=true;var list=eager.slice(0,16),i=0;function next(){if(i>=list.length)return;load(list[i++]).catch(function(){}).then(next)}for(var k=0;k<4;k++)next()}
 function unlock(){var AC=window.AudioContext||window.webkitAudioContext;try{if(AC&&!ctx){ctx=new AC({latencyHint:'interactive'});warm()}if(ctx&&ctx.state!=='running')ctx.resume().catch(function(){});if(ctx&&!unlocked){unlocked=true;var s=ctx.createBufferSource();s.buffer=ctx.createBuffer(1,1,22050);s.connect(ctx.destination);s.start(0)}}catch(e){}if(!htmlAudio&&window.Audio){try{htmlAudio=new Audio();htmlAudio.preload='auto'}catch(e){}}}
 ['pointerdown','touchstart','touchend','mousedown','keydown'].forEach(function(t){window.addEventListener(t,unlock,{capture:true,passive:true})});
 function fire(u,type){try{u.dispatchEvent(new Event(type))}catch(e){try{var h=u['on'+type];if(h)h.call(u,{type:type,utterance:u})}catch(_){}}}
@@ -48,11 +60,12 @@ function toNative(item){
  runNative(item);
 }
 function runNative(item){cur=item;item.native=true;var w=function(){item.u.removeEventListener('end',w);item.u.removeEventListener('error',w);if(cur===item){cur=null;pump()}};item.u.addEventListener('end',w);item.u.addEventListener('error',w);try{nativeSpeak(item.u)}catch(e){w();fire(item.u,'error')}}
-function playBuffers(item,bufs){if(ctx.state!=='running'){playHtml(item);return}var i=0,vol=typeof item.u.volume==='number'?item.u.volume:1,src=null,timer=0;
+function playBuffers(item,bufs){if(cur!==item)return;if(ctx.state!=='running'){playHtml(item);return}var i=0,vol=typeof item.u.volume==='number'?item.u.volume:1,src=null,timer=0;
  stopCur=function(){clearTimeout(timer);if(src){src.onended=null;try{src.stop()}catch(e){}}};
- function step(){if(cur!==item)return;if(i>=bufs.length){done(item);return}try{if(ctx.state!=='running'){toNative(item);return}var s=ctx.createBufferSource(),g=ctx.createGain();g.gain.value=vol;s.buffer=bufs[i];s.__clip=item.fs[i];s.connect(g);g.connect(ctx.destination);s.onended=function(){i++;timer=setTimeout(step,i<bufs.length?110:0)};src=s;s.start(0);if(!item.started){item.started=true;fire(item.u,'start')}}catch(e){toNative(item)}}
+ function step(){if(cur!==item)return;if(i>=bufs.length){done(item);return}try{if(ctx.state!=='running'){toNative(item);return}var s=ctx.createBufferSource(),g=ctx.createGain();g.gain.value=vol;s.buffer=bufs[i];s.__clip=item.fs[i];s.connect(g);g.connect(ctx.destination);s.onended=function(){i++;timer=setTimeout(step,i<bufs.length?180:0)};src=s;s.start(0);if(!item.started){item.started=true;fire(item.u,'start')}}catch(e){toNative(item)}}
  step()}
 function playHtml(item){
+ if(cur!==item)return;
  if(!htmlAudio){toNative(item);return}
  var index=0,startTimer;
  var volume=typeof item.u.volume==='number'?item.u.volume:1;

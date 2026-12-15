@@ -59,10 +59,56 @@ function toNative(item){
  if(item.started){fire(item.u,'error');pump();return}
  runNative(item);
 }
-function runNative(item){cur=item;item.native=true;var w=function(){item.u.removeEventListener('end',w);item.u.removeEventListener('error',w);if(cur===item){cur=null;pump()}};item.u.addEventListener('end',w);item.u.addEventListener('error',w);try{nativeSpeak(item.u)}catch(e){w();fire(item.u,'error')}}
+function runNative(item){cur=item;item.native=true;var w=function(){item.u.removeEventListener('end',w);item.u.removeEventListener('error',w);if(cur===item){cur=null;pump()}};item.u.addEventListener('end',w);item.u.addEventListener('error',w);try{nativeLesson(item.u)}catch(e){w();fire(item.u,'error')}}
+// Approved listening lab profiles. Select per clip so feedback and explanations can differ.
+const lessonCurves=[
+ [[1.01,1.04,1.02,1.005,1.035,1.016,1.01,1.046,1.052],[1.02,1.07,1.042,1.003,1.064,1.035,1.009,1.075,1.09]],
+ [[1.018,1.056,1.036,1.05,1.016],[1.034,1.09,1.051,1.082,1.02]],
+ [[1.005,1.028,1.016,1.005,1.033,1.016,1.002],[1.02,1.055,1.031,1.008,1.059,1.032,1.002]]
+];
+let clipLabels;
+function lessonProfile(u,text,part=0){
+ if(!isChinese(u)||u.rate>0&&u.rate<=.7)return null;
+ const t=norm(text);
+ const praise=/答對|對了[！!]|太棒|好棒|真棒|好厲害|恭喜|過關|成功了|做到了|完成任務|挑戰完成|闖關成功|得到.*貼紙|獲得.*星星|再收集.*星星|你有.*顆星星|得分|解鎖|找對了|全對|獎勵|好極了/.test(t);
+ const retry=/再試|沒關係|不對|答錯|差一點|想一想|再想|再看|再聽一次/.test(t);
+ const task=/挑戰|闖關|猜猜看|找找看|選出|選答案|選一個答案|下一題|數一數|排排看|先聽小熊敲|換你|輪到你|任務開始|倒數|準備好了嗎/.test(t);
+ if(/[ㄅ-ㄩˊˇˋ˙]|聲調|[一二三四輕]聲|拼音/.test(t)||(!praise&&!task&&!retry&&t.length<=6))return null;
+ const game=!!document.querySelector('.mission-card,.mission-game')?.getClientRects?.().length;
+ const energetic=!retry&&(praise||task||(game&&part===0));
+ const row=praise&&!retry?1:/[？?]$/.test(t)?0:2;
+ return {mode:energetic?'C':'B',curve:lessonCurves[row][energetic?1:0]};
+}
+function profileAt(item,i){
+ if(item.fs.length===1)return lessonProfile(item.u,item.u.text);
+ if(!clipLabels)clipLabels=new Map(Object.entries(map).map(([t,f])=>[f,t]));
+ if(item.parts)return lessonProfile(item.u,item.u.text);
+ return lessonProfile(item.u,clipLabels.get(item.fs[i])||item.u.text,i);
+}
+function startLesson(s,b,profile){
+ const x=b.getChannelData(0),hz=b.sampleRate;
+ let l=0,h=x.length;
+ while(l<h&&Math.abs(x[l])<.003)l++;
+ while(h>l&&Math.abs(x[h-1])<.003)h--;
+ if(h===l){s.start(0);return}
+ const from=Math.max(0,l/hz-.06),duration=Math.min(b.duration,h/hz+.14)-from;
+ const c=profile.curve,avg=(c.reduce((a,v)=>a+v,0)-(c[0]+c[c.length-1])/2)/(c.length-1);
+ const at=ctx.currentTime+.015;
+ if(s.playbackRate.setValueCurveAtTime)s.playbackRate.setValueCurveAtTime(new Float32Array(c),at,duration/avg);
+ else s.playbackRate.value=avg;
+ s.start(at,from,duration);
+}
+function nativeLesson(u){
+ const p=lessonProfile(u,u.text);
+ if(p){try{u.pitch=p.mode==='C'?1.09:1.035;u.rate=p.mode==='C' ? .98 : .94}catch(e){}}
+ return nativeSpeak(u);
+}
 function playBuffers(item,bufs){if(cur!==item)return;if(ctx.state!=='running'){playHtml(item);return}var i=0,vol=typeof item.u.volume==='number'?item.u.volume:1,src=null,timer=0;
  stopCur=function(){clearTimeout(timer);if(src){src.onended=null;try{src.stop()}catch(e){}}};
- function step(){if(cur!==item)return;if(i>=bufs.length){done(item);return}try{if(ctx.state!=='running'){toNative(item);return}var s=ctx.createBufferSource(),g=ctx.createGain();g.gain.value=vol;s.buffer=bufs[i];s.__clip=item.fs[i];s.connect(g);g.connect(ctx.destination);s.onended=function(){i++;timer=setTimeout(step,i<bufs.length?180:0)};src=s;s.start(0);if(!item.started){item.started=true;fire(item.u,'start')}}catch(e){toNative(item)}}
+ function step(){if(cur!==item)return;if(i>=bufs.length){done(item);return}try{if(ctx.state!=='running'){toNative(item);return}var s=ctx.createBufferSource(),g=ctx.createGain();g.gain.value=vol;
+ const profile=profileAt(item,i);
+ if(profile){s.buffer=bufs[i]}else{s.buffer=bufs[i];}
+ s.__clip=item.fs[i];s.connect(g);g.connect(ctx.destination);s.onended=function(){i++;timer=setTimeout(step,i<bufs.length?180:0)};src=s;if(profile)startLesson(s,bufs[i],profile);else s.start(0);if(!item.started){item.started=true;fire(item.u,'start')}}catch(e){toNative(item)}}
  step()}
 function playHtml(item){
  if(cur!==item)return;
@@ -93,6 +139,9 @@ function playHtml(item){
   try{
    htmlAudio.volume=volume;
    htmlAudio.src=url(item.fs[index]);
+   const style=profileAt(item,index);
+   if(style){htmlAudio.preservesPitch=false;htmlAudio.playbackRate=style.mode==='C' ? 1.055 : 1.025}
+   else {htmlAudio.preservesPitch=true;htmlAudio.playbackRate=1}
    startTimer=setTimeout(failed,4000);
    var playback=htmlAudio.play();
    if(playback&&playback.then)playback.then(started,failed);
@@ -116,7 +165,7 @@ function playItem(item){
  var settled=false,t=setTimeout(function(){if(!settled){settled=true;playHtml(item)}},800);
  Promise.all(item.fs.map(load)).then(function(b){if(!settled){settled=true;clearTimeout(t);playBuffers(item,b)}},function(){if(!settled){settled=true;clearTimeout(t);playHtml(item)}})}
 synth.speak=function(u){
- if(!cur&&!queue.length&&(!isChinese(u)||(map&&!lookup(u))))return nativeSpeak(u);
+ if(!cur&&!queue.length&&(!isChinese(u)||(map&&!lookup(u))))return nativeLesson(u);
  queue.push({u:u});
  pump();
 };

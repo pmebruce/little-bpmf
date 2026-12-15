@@ -11,20 +11,29 @@ var HAN=/[\u3400-\u9fff]/;
 function norm(t){return String(t==null?'':t).replace(/\s+/g,' ').trim()}
 function clean(p){return p.replace(/^[\s，、：:·\-—]+|[\s，、：:·\-—]+$/g,'')}
 function pieces(s){var out=[],buf='';for(var i=0;i<s.length;i++){var c=s[i];buf+=c;if('。！？!?；'.indexOf(c)>=0){out.push(buf.trim());buf=''}}if(buf.trim())out.push(buf.trim());return out}
-var manifestTimer;
-var manifestRequest=fetch(BASE+'manifest.json?v='+VER).then(function(response){
- if(response.ok===false)throw new Error('Voice manifest unavailable');
- return response.json();
-});
-var manifestDeadline=new Promise(function(resolve){
- manifestTimer=setTimeout(function(){resolve({})},3000);
-});
-var mapReady=Promise.race([manifestRequest,manifestDeadline]).catch(function(){return {}}).then(function(manifest){
- clearTimeout(manifestTimer);
- map=manifest&&manifest.clips||{};
- eager=manifest&&Array.isArray(manifest.eager)?manifest.eager:[];
- if(ctx)warm();else prime();
-});
+var mapReady=null;
+function loadManifest(){
+ if(map)return Promise.resolve();
+ if(mapReady)return mapReady;
+ var timer,controller=window.AbortController?new window.AbortController():null;
+ var request=fetch(BASE+'manifest.json?v='+VER,controller?{signal:controller.signal}:undefined).then(function(response){
+  if(response.ok===false)throw new Error('Voice manifest unavailable');
+  return response.json();
+ });
+ var deadline=new Promise(function(resolve){
+  timer=setTimeout(function(){resolve(null);if(controller)controller.abort()},3000);
+ });
+ mapReady=Promise.race([request,deadline]).then(function(manifest){
+  if(!manifest||!manifest.clips||typeof manifest.clips!=='object')return;
+  map=manifest.clips;
+  eager=Array.isArray(manifest.eager)?manifest.eager:[];
+  if(ctx)warm();else prime();
+ }).catch(function(){}).finally(function(){clearTimeout(timer);mapReady=null});
+ return mapReady;
+}
+loadManifest();
+window.addEventListener('online',function(){if(!map)loadManifest()});
+window.addEventListener('pagehide',function(){synth.cancel()});
 function url(f){return BASE+f+'?v='+VER}
 // Start fetching a small first group without unlocking audio or decoding the whole library.
 var firstBytes={};
@@ -38,7 +47,17 @@ function takeClip(f){
  var p=firstBytes[f];delete firstBytes[f];
  return p?p.then(function(b){return b||readClip(f)}):readClip(f);
 }
-function load(f){if(buffers[f])return Promise.resolve(buffers[f]);if(!ctx)return Promise.reject();if(!loading[f])loading[f]=takeClip(f).then(function(b){return new Promise(function(ok,no){ctx.decodeAudioData(b,ok,no)})}).then(function(b){delete loading[f];buffers[f]=b;var keys=Object.keys(buffers);if(keys.length>40)delete buffers[keys[0]];return b}).catch(function(e){delete loading[f];throw e});return loading[f]}
+// Bound retained PCM independently of the number of recordings.
+function rememberClip(f,b){
+ buffers[f]=b;
+ var keys=Object.keys(buffers),bytes=0;
+ for(var i=keys.length-1;i>=0;i--){
+  var clip=buffers[keys[i]];
+  bytes+=clip.length*clip.numberOfChannels*4;
+  if(keys.length-i>40||bytes>24*1024*1024)delete buffers[keys[i]];
+ }
+}
+function load(f){if(buffers[f])return Promise.resolve(buffers[f]);if(!ctx)return Promise.reject();if(!loading[f])loading[f]=takeClip(f).then(function(b){return new Promise(function(ok,no){ctx.decodeAudioData(b,ok,no)})}).then(function(b){delete loading[f];rememberClip(f,b);return b}).catch(function(e){delete loading[f];throw e});return loading[f]}
 function warm(){if(warmed||!map)return;warmed=true;var list=eager.slice(0,16),i=0;function next(){if(i>=list.length)return;load(list[i++]).catch(function(){}).then(next)}for(var k=0;k<4;k++)next()}
 function unlock(){var AC=window.AudioContext||window.webkitAudioContext;try{if(AC&&!ctx){ctx=new AC({latencyHint:'interactive'});warm()}if(ctx&&ctx.state!=='running')ctx.resume().catch(function(){});if(ctx&&!unlocked){unlocked=true;var s=ctx.createBufferSource();s.buffer=ctx.createBuffer(1,1,22050);s.connect(ctx.destination);s.start(0)}}catch(e){}if(!htmlAudio&&window.Audio){try{htmlAudio=new Audio();htmlAudio.preload='auto'}catch(e){}}}
 ['pointerdown','touchstart','touchend','mousedown','keydown'].forEach(function(t){window.addEventListener(t,unlock,{capture:true,passive:true})});
@@ -134,7 +153,7 @@ function playHtml(item){
   }
   function failed(){if(isCurrent())toNative(item)}
   htmlAudio.onplaying=started;
-  htmlAudio.onended=function(){clearTimeout(startTimer);index++;step()};
+  htmlAudio.onended=function(){if(!isCurrent())return;clearTimeout(startTimer);index++;step()};
   htmlAudio.onerror=failed;
   try{
    htmlAudio.volume=volume;
@@ -154,7 +173,7 @@ function pump(){
  var item=queue.shift();
  cur=item;
  if(!map&&isChinese(item.u)){
-  mapReady.then(function(){if(cur===item)playItem(item)});
+  loadManifest().then(function(){if(cur===item)playItem(item)});
  }else playItem(item);
 }
 function playItem(item){
@@ -165,7 +184,7 @@ function playItem(item){
  var settled=false,t=setTimeout(function(){if(!settled){settled=true;playHtml(item)}},800);
  Promise.all(item.fs.map(load)).then(function(b){if(!settled){settled=true;clearTimeout(t);playBuffers(item,b)}},function(){if(!settled){settled=true;clearTimeout(t);playHtml(item)}})}
 synth.speak=function(u){
- if(!cur&&!queue.length&&(!isChinese(u)||(map&&!lookup(u))))return nativeLesson(u);
+ if(!cur&&!queue.length&&!isChinese(u))return nativeLesson(u);
  queue.push({u:u});
  pump();
 };
@@ -173,6 +192,6 @@ synth.cancel=function(){var q=queue,c=cur;queue=[];cur=null;if(stopCur){stopCur(
 function g(n){var d=Object.getOwnPropertyDescriptor(proto,n);return d&&d.get?d.get.call(synth):false}
 try{Object.defineProperty(synth,'speaking',{configurable:true,get:function(){return (!!cur&&!cur.native)||g('speaking')}})}catch(e){}
 try{Object.defineProperty(synth,'pending',{configurable:true,get:function(){return queue.length>0||g('pending')}})}catch(e){}
-window.NaturalVoice={version:VER,ready:mapReady,unlock:unlock,has:function(t){return !!lookup({text:t,lang:'zh-TW'})},buffers:buffers};
+window.NaturalVoice={version:VER,get ready(){return loadManifest()},unlock:unlock,has:function(t){return !!lookup({text:t,lang:'zh-TW'})},buffers:buffers};
 })();
 
